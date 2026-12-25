@@ -29,6 +29,7 @@ struct GpuHeapOwner;
 struct TextureHeapOwner;
 struct TextureDescriptorHeap;
 struct SamplerDescriptorHeap;
+struct SpatialScaler;
 
 enum class Error : uint8
 {
@@ -552,9 +553,26 @@ struct SamplerDesc
     AddressMode address_u = AddressMode::repeat;
     AddressMode address_v = AddressMode::repeat;
     AddressMode address_w = AddressMode::repeat;
-    bool anisotropic = false; // Uses the API's fixed 4x profile.
+    bool anisotropic = false; // Uses 16x anisotropic filtering.
     bool compare_enabled = false;
     CompareOp compare = CompareOp::less_equal;
+};
+
+enum class SpatialScalerMode : uint8
+{
+    perceptual, // sRGB input and output textures
+    linear,     // linear [0, 1] input and output textures
+};
+
+struct SpatialScalerDesc
+{
+    Format color_format = Format::undefined;
+    Format output_format = Format::undefined;
+    uint32 input_width = 0;
+    uint32 input_height = 0;
+    uint32 output_width = 0;
+    uint32 output_height = 0;
+    SpatialScalerMode mode = SpatialScalerMode::perceptual;
 };
 
 struct BlendComponentState
@@ -783,6 +801,16 @@ void destroy_sampler_descriptor_heap(SamplerDescriptorHeap* heap) noexcept;
 void write_sampler_descriptor(SamplerDescriptorHeap* heap, uint32 index, const SamplerDesc& desc = {}) noexcept;
 void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source_index, SamplerDescriptorHeap* destination,
                               uint32 destination_index, uint32 count) noexcept;
+
+// Spatial upscaler (MetalFX on Metal). Returns nullptr when the backend or device does not support it.
+// The input texture needs the sampled usage; the output needs color_attachment | sampled, private storage,
+// and output_width x output_height extent. Encode outside render passes; the encoding orders prior writes
+// to the input and later reads of the output on this command buffer. content_width/height select the
+// active input region.
+[[nodiscard]] SpatialScaler* create_spatial_scaler(Device* device, const SpatialScalerDesc& desc) noexcept;
+void destroy_spatial_scaler(SpatialScaler* scaler) noexcept;
+void encode_spatial_scaler(CommandBuffer* commands, SpatialScaler* scaler, const Texture* color, Texture* output,
+                           uint32 content_width, uint32 content_height) noexcept;
 
 [[nodiscard]] PSO* create_graphics_pso(Device* device, const GraphicsPSODesc& desc) noexcept;
 [[nodiscard]] PSO* create_mesh_pso(Device* device, const MeshPSODesc& desc) noexcept;

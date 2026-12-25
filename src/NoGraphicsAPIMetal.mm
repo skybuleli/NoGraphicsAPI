@@ -1,6 +1,7 @@
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
 #include "BufferAddressMap.hpp"
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -120,6 +121,16 @@ MTLTextureType texture_type(TextureType type)
     return MTLTextureType2D;
 }
 
+MTLTextureUsage texture_usage(TextureUsage usage)
+{
+    MTLTextureUsage result = MTLTextureUsageUnknown;
+    if (has_usage(usage, TextureUsage::sampled)) result |= MTLTextureUsageShaderRead;
+    if (has_usage(usage, TextureUsage::storage)) result |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    if (has_usage(usage, TextureUsage::color_attachment) || has_usage(usage, TextureUsage::depth_stencil_attachment))
+        result |= MTLTextureUsageRenderTarget;
+    return result;
+}
+
 MTLTextureDescriptor* texture_descriptor(const TextureDesc& desc)
 {
     MTLTextureDescriptor* result = [MTLTextureDescriptor new];
@@ -133,11 +144,7 @@ MTLTextureDescriptor* texture_descriptor(const TextureDesc& desc)
                          desc.type == TextureType::two_d_array ? desc.layer_count : 1;
     result.storageMode = MTLStorageModePrivate;
     result.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-    result.usage = MTLTextureUsageUnknown;
-    if (has_usage(desc.usage, TextureUsage::sampled)) result.usage |= MTLTextureUsageShaderRead;
-    if (has_usage(desc.usage, TextureUsage::storage)) result.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    if (has_usage(desc.usage, TextureUsage::color_attachment) || has_usage(desc.usage, TextureUsage::depth_stencil_attachment))
-        result.usage |= MTLTextureUsageRenderTarget;
+    result.usage = texture_usage(desc.usage);
     if (desc.mutable_format || get_texture_format_info(desc.format).stencil) result.usage |= MTLTextureUsagePixelFormatView;
     return result;
 }
@@ -220,6 +227,20 @@ struct PSO
     MTLSize threads = {1, 1, 1};
     MTLSize object_threads = {1, 1, 1};
     bool mesh = false;
+};
+
+struct SpatialScaler
+{
+    Device* device = nullptr;
+    id<MTL4FXSpatialScaler> scaler = nil;
+    Format color_format = Format::undefined;
+    Format output_format = Format::undefined;
+    uint32 input_width = 0;
+    uint32 input_height = 0;
+    uint32 output_width = 0;
+    uint32 output_height = 0;
+    MTLTextureUsage color_usage = MTLTextureUsageUnknown;
+    MTLTextureUsage output_usage = MTLTextureUsageUnknown;
 };
 
 struct CounterPage
@@ -1165,7 +1186,7 @@ void write_sampler_descriptor(SamplerDescriptorHeap* heap, uint32 index, const S
         sampler.sAddressMode = address_modes[static_cast<uint32>(desc.address_u)];
         sampler.tAddressMode = address_modes[static_cast<uint32>(desc.address_v)];
         sampler.rAddressMode = address_modes[static_cast<uint32>(desc.address_w)];
-        sampler.maxAnisotropy = desc.anisotropic ? 4 : 1;
+        sampler.maxAnisotropy = desc.anisotropic ? 16 : 1;
         sampler.compareFunction = desc.compare_enabled ? static_cast<MTLCompareFunction>(desc.compare) : MTLCompareFunctionNever;
         sampler.supportArgumentBuffers = YES;
         id<MTLSamplerState> state = [heap->device->metal newSamplerStateWithDescriptor:sampler];
@@ -1194,6 +1215,89 @@ void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source
             static_cast<MTLResourceID*>(destination->buffer.contents)[destination_index + i] =
                 state ? state.gpuResourceID : MTLResourceID{};
         }
+    }
+}
+
+SpatialScaler* create_spatial_scaler(Device* device, const SpatialScalerDesc& desc) noexcept
+{
+    @autoreleasepool
+    {
+        assert(device);
+        if (!desc.input_width || !desc.input_height || desc.output_width < desc.input_width || desc.output_height < desc.input_height)
+        {
+            report_error("spatial scaler dimensions", nil);
+            return nullptr;
+        }
+        const MTLPixelFormat color_format = pixel_format(desc.color_format);
+        const MTLPixelFormat output_format = pixel_format(desc.output_format);
+        if (color_format == MTLPixelFormatInvalid || output_format == MTLPixelFormatInvalid)
+        {
+            report_error("spatial scaler format", nil);
+            return nullptr;
+        }
+        if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device->metal]) return nullptr;
+        MTLFXSpatialScalerDescriptor* descriptor = [MTLFXSpatialScalerDescriptor new];
+        descriptor.colorTextureFormat = color_format;
+        descriptor.outputTextureFormat = output_format;
+        descriptor.inputWidth = desc.input_width;
+        descriptor.inputHeight = desc.input_height;
+        descriptor.outputWidth = desc.output_width;
+        descriptor.outputHeight = desc.output_height;
+        descriptor.colorProcessingMode = desc.mode == SpatialScalerMode::linear
+            ? MTLFXSpatialScalerColorProcessingModeLinear : MTLFXSpatialScalerColorProcessingModePerceptual;
+        id<MTL4FXSpatialScaler> scaler = [descriptor newSpatialScalerWithDevice:device->metal compiler:device->compiler];
+        [descriptor release];
+        if (!scaler)
+        {
+            report_error("spatial scaler", nil);
+            return nullptr;
+        }
+        return new SpatialScaler{.device = device, .scaler = scaler, .color_format = desc.color_format, .output_format = desc.output_format,
+                                 .input_width = desc.input_width, .input_height = desc.input_height,
+                                 .output_width = desc.output_width, .output_height = desc.output_height,
+                                 .color_usage = scaler.colorTextureUsage, .output_usage = scaler.outputTextureUsage};
+    }
+}
+
+void destroy_spatial_scaler(SpatialScaler* scaler) noexcept
+{
+    @autoreleasepool
+    {
+        if (!scaler) return;
+        [(id)scaler->scaler release];
+        delete scaler;
+    }
+}
+
+void encode_spatial_scaler(CommandBuffer* commands, SpatialScaler* scaler, const Texture* color, Texture* output,
+                           uint32 content_width, uint32 content_height) noexcept
+{
+    @autoreleasepool
+    {
+        assert(commands && scaler && color && output);
+        assert(commands->recording && !commands->render && !commands->render_continuation);
+        assert(color->device == commands->device && output->device == commands->device && scaler->device == commands->device);
+        assert(color->desc.format == scaler->color_format && output->desc.format == scaler->output_format);
+        assert(color->desc.extent.x == scaler->input_width && color->desc.extent.y == scaler->input_height);
+        assert(output->desc.extent.x == scaler->output_width && output->desc.extent.y == scaler->output_height);
+        assert(content_width && content_height && content_width <= scaler->input_width && content_height <= scaler->input_height);
+        assert((texture_usage(color->desc.usage) & scaler->color_usage) == scaler->color_usage);
+        assert((texture_usage(output->desc.usage) & scaler->output_usage) == scaler->output_usage);
+        // MetalFX's internal encoder cannot be annotated with this API's barriers: publish a full-stage
+        // dependency on a helper compute encoder before the scaler encodes, and leave the matching
+        // all-stage dependency pending for the next API encoder.
+        accumulate_barrier(commands->barriers, MTLStageAll, MTLStageAll, MTL4VisibilityOptionDevice);
+        commands->barriers_pending = true;
+        compute_encoder(commands);
+        end_compute(commands);
+        id<MTL4CommandBuffer> buffer = native_commands(commands);
+        scaler->scaler.colorTexture = color->texture;
+        scaler->scaler.outputTexture = output->texture;
+        scaler->scaler.inputContentWidth = content_width;
+        scaler->scaler.inputContentHeight = content_height;
+        [scaler->scaler encodeToCommandBuffer:buffer];
+        accumulate_barrier(commands->barriers, MTLStageAll, MTLStageAll, MTL4VisibilityOptionDevice);
+        commands->barriers_pending = true;
     }
 }
 

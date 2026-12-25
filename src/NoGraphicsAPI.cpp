@@ -3547,7 +3547,7 @@ void write_sampler_descriptor(SamplerDescriptorHeap* heap, uint32 index, const S
         .addressModeV = static_cast<VkSamplerAddressMode>(desc.address_v),
         .addressModeW = static_cast<VkSamplerAddressMode>(desc.address_w),
         .anisotropyEnable = desc.anisotropic ? VK_TRUE : VK_FALSE,
-        .maxAnisotropy = desc.anisotropic ? 4.0f : 1.0f,
+        .maxAnisotropy = desc.anisotropic ? 16.0f : 1.0f,
         .compareEnable = desc.compare_enabled ? VK_TRUE : VK_FALSE,
         .compareOp = static_cast<VkCompareOp>(desc.compare),
         .maxLod = VK_LOD_CLAMP_NONE,
@@ -4795,6 +4795,31 @@ void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage 
     pending.srcAccessMask |= to_vk(before_access, commands->state->descriptor_heap);
     pending.dstStageMask |= to_vk(after);
     pending.dstAccessMask |= to_vk(after_access, commands->state->descriptor_heap);
+}
+
+SpatialScaler* create_spatial_scaler(Device* device, const SpatialScalerDesc& desc) noexcept
+{
+    (void)device;
+    (void)desc;
+    return nullptr;
+}
+
+void destroy_spatial_scaler(SpatialScaler* scaler) noexcept
+{
+    assert(!scaler);
+    (void)scaler;
+}
+
+void encode_spatial_scaler(CommandBuffer* commands, SpatialScaler* scaler, const Texture* color, Texture* output,
+                           uint32 content_width, uint32 content_height) noexcept
+{
+    (void)commands;
+    (void)scaler;
+    (void)color;
+    (void)output;
+    (void)content_width;
+    (void)content_height;
+    assert(!"spatial scaler is unavailable on Vulkan");
 }
 
 } // namespace gpu
